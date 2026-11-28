@@ -47,6 +47,68 @@ common_xauth_disarm() {
 # paths leave $XDG_RUNTIME_DIR unset.
 PULSEDIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
+# common_pulse_bridge_sync
+#
+# module-tunnel-sink-new binds to the main server's default sink at load time
+# and does not follow later default changes (e.g. headphones plugged in after
+# login). Worse, if the sink it was bound to disappears when the card profile
+# changes, the module unloads itself and the bridge loses its only sink.
+# Re-point (or recreate) the tunnel before a browser starts, otherwise browser
+# audio keeps going to the boot-time sink. Silent no-op when the stack is down
+# or already correct.
+common_pulse_bridge_sync() {
+    local mainsock="${PULSEDIR}/pulse/native" brsock=/run/audiobridge/native
+    [ -S "$mainsock" ] && [ -S "$brsock" ] || return 0
+
+    local def cur idx args
+    def=$(PULSE_SERVER="unix:$mainsock" XDG_RUNTIME_DIR=/nonexistent \
+          pactl info 2>/dev/null | sed -n 's/^Default Sink: //p')
+    [ -n "$def" ] || return 0
+
+    # Which main-server sink is the bridge tunnel currently feeding?
+    idx=$(PULSE_SERVER="unix:$mainsock" XDG_RUNTIME_DIR=/nonexistent \
+          pactl list sink-inputs 2>/dev/null | awk '
+            /^Sink Input #/ { sink=""; next }
+            /^[[:space:]]*Sink: / { sink=$2 }
+            /media.name = "Tunnel for / { print sink; exit }')
+    if [ -n "$idx" ]; then
+        cur=$(PULSE_SERVER="unix:$mainsock" XDG_RUNTIME_DIR=/nonexistent \
+              pactl list sinks short 2>/dev/null | awk -v i="$idx" '$1 == i { print $2; exit }')
+    fi
+    [ "${cur:-}" = "$def" ] && return 0
+
+    # Do not cut a bridge stream that is already playing: reloading the tunnel
+    # destroys the sink it sits on. The new browser will share the current
+    # output; a later launch (after that stream stops) will re-point it.
+    if PULSE_SERVER="unix:$brsock" XDG_RUNTIME_DIR=/nonexistent \
+         pactl list sink-inputs 2>/dev/null | grep -q 'Corked: no'; then
+        printf '%s\n' "common_xauth: bridge is in use; not re-pointing audio" >&2
+        return 0
+    fi
+
+    # Prefer the live module's own arguments; if the tunnel already died (its
+    # remote sink vanished with the old card profile), take the load line from
+    # bridge.pa and recreate it. Either way it re-resolves the main default.
+    local had=0
+    args=$(PULSE_SERVER="unix:$brsock" XDG_RUNTIME_DIR=/nonexistent \
+           pactl list modules short 2>/dev/null | awk '
+             $2 == "module-tunnel-sink-new" { $1=""; $2=""; sub(/^  /, ""); print; exit }')
+    if [ -n "$args" ]; then
+        had=1
+    else
+        args=$(sed -n 's/^[[:space:]]*load-module[[:space:]]\+module-tunnel-sink-new[[:space:]]\+//p' \
+                    "$HOME/.pulse/bridge.pa" 2>/dev/null | head -1)
+    fi
+    [ -n "$args" ] || return 0
+    if [ "$had" = 1 ]; then
+        PULSE_SERVER="unix:$brsock" XDG_RUNTIME_DIR=/nonexistent \
+            pactl unload-module module-tunnel-sink-new >/dev/null 2>&1 || return 0
+    fi
+    PULSE_SERVER="unix:$brsock" XDG_RUNTIME_DIR=/nonexistent \
+        pactl load-module module-tunnel-sink-new $args >/dev/null 2>&1 || return 0
+    printf '%s\n' "common_xauth: bridge audio re-pointed at $def" >&2
+}
+
 # common_docker_args <array-name> [--pulse session|bridge|none] [--no-dri] [--no-shm]
 #
 # Fills <array-name> with the plumbing every launcher shares, so a script only
@@ -74,7 +136,8 @@ common_docker_args() {
     case $pulse in
         session) _cda_out+=( -v "${PULSEDIR}/pulse:${PULSEDIR}/pulse"
                              -e PULSE_SERVER=unix:"${PULSEDIR}/pulse/native" ) ;;
-        bridge)  _cda_out+=( -v /run/audiobridge:/run/audiobridge
+        bridge)  common_pulse_bridge_sync
+                 _cda_out+=( -v /run/audiobridge:/run/audiobridge
                              -e PULSE_SERVER=unix:/run/audiobridge/native ) ;;
         none) ;;
     esac
