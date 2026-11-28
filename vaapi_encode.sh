@@ -130,6 +130,17 @@ TARGET="/dev/shm/$BASE.HEVC.mp4"
 #     -c:a copy \
 #     -noautoscale \
 #     "$TARGET"
+#
+# For cropping and mirroring a certain youtube video :-)
+#
+# ffmpeg -y -extra_hw_frames 64 \
+#    -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va \
+#    -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi \
+#    -i "youtube.id.yqfPk85tEj8.mp4" \
+#    -vf 'hwdownload,format=nv12,crop=1920:1400:1920:360,hflip,hwupload' \
+#    -c:v hevc_vaapi -qp 22 -noautoscale \
+#    -c:a copy \
+#    "$TARGET"
 
 ffmpeg \
     -extra_hw_frames 64 \
