@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# dictate — system-wide speech-to-text for X11/i3, backed by a whisper.cpp server reachable on the LAN.
+#
+# USAGE
+#   dictate start            start recording (wired to an i3 binding; enters i3 mode "dictate")
+#   dictate stop             stop recording, transcribe, deliver the text  (bound to SPACE)
+#   dictate cancel           stop and discard                             (bound to Escape)
+#   dictate toggle           stop if recording, else start
+#   dictate --file F [--print] [--type] [--clipboard] [--window ID]
+#                            transcribe an existing audio file instead of recording (testing)
+#   dictate status
+#
+# DELIVERY
+#   type (default)  xdotool XTEST typing into the window that had focus when recording began
+#   clipboard       xclip only; you paste yourself
+#   print           stdout only (what a pi extension / pipe would use)
+#   Every non-print run also puts the text on the clipboard as a fallback.
+#
+# CONFIG
+#   Read from dictate.conf sitting next to this script (resolved through symlinks).
+#   A missing config is fatal: there are no baked-in endpoints.
+#   Precedence: environment > dictate.conf > built-in defaults below.
+#
+#   WHISPER_URL        required; full transcriptions URL (…/v1/audio/transcriptions)
+#   MODEL              default whisper-1     (whisper-server ignores the field)
+#   LANGUAGE           default auto          (per-request override of the server default)
+#   MIN_SECS           default 0.5           refuse to send anything shorter
+#   SILENCE_DB         default -40           peak level below this = nothing was said
+#   MAX_SECS           default 300           hard stop, so a forgotten mode cannot record forever
+#   CLEANUP            0 (default) | 1       run the transcript through an OpenAI-compatible LLM
+#   CLEANUP_URL        required when CLEANUP=1
+#   CLEANUP_MODEL      required when CLEANUP=1
+#   CLEANUP_KEY        default local
+#   CLEANUP_MAX_SECS   default 4             give up and use the raw transcript past this
+#   CLEANUP_EXTRA      default {"chat_template_kwargs":{"enable_thinking":false}}
+#                      Reasoning tokens are what make cleanup slow: a reasoning-model endpoint
+#                      spends ~650 chars thinking about a one-line rewrite (2.2s vs 0.4s).
+#                      Servers that reject unknown fields are handled by the fail-open path;
+#                      set CLEANUP_EXTRA={} if yours needs the plain OpenAI body.
+#
+# NOTES
+#   * The recording never leaves the LAN: parecord -> wav -> your whisper endpoint.
+#   * The WAV is shredded as soon as it has been transcribed, and on every exit path.
+#   * The script creates no window, so it cannot steal focus from the app you dictate into.
+#   * It always releases the i3 mode on exit, including on error and on MAX_SECS.
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]:-$0}")"
+CONF="$(dirname "$SELF")/dictate.conf"
+
+# The environment must win over the config file, so snapshot what was explicitly set
+# before sourcing it. Without this, a conf value silently defeats `CLEANUP=0 dictate …`.
+declare -A ENV_SET=()
+for _v in WHISPER_URL MODEL LANGUAGE MIN_SECS MAX_SECS CLEANUP CLEANUP_URL CLEANUP_MODEL \
+          CLEANUP_KEY CLEANUP_MAX_SECS CLEANUP_EXTRA; do
+  [ -n "${!_v+x}" ] && ENV_SET[$_v]="${!_v}"
+done
+
+# There are no baked-in endpoints: without the config there is nothing to talk to,
+# so fail immediately instead of failing later, mid-dictation.
+if [ -r "$CONF" ]; then
+  # shellcheck disable=SC1090
+  . "$CONF"
+elif [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ] || [ "${1:-}" = "help" ]; then
+  :   # help stays available so the config can be written without reading the source
+else
+  notify-send -a dictate -u critical -t 8000 \
+    "dictate: missing config" "$CONF" 2>/dev/null || true
+  printf 'dictate: missing config: %s\n' "$CONF" >&2
+  printf '         create it next to the script (CONFIG section of: dictate --help)\n' >&2
+  exit 1
+fi
+
+for _v in "${!ENV_SET[@]}"; do printf -v "$_v" '%s' "${ENV_SET[$_v]}"; done
+unset _v
+
+WHISPER_URL="${WHISPER_URL:-}"
+MODEL="${MODEL:-whisper-1}"
+LANGUAGE="${LANGUAGE:-auto}"
+MIN_SECS="${MIN_SECS:-0.5}"
+SILENCE_DB="${SILENCE_DB:--40}"
+MAX_SECS="${MAX_SECS:-300}"
+CLEANUP="${CLEANUP:-0}"
+CLEANUP_URL="${CLEANUP_URL:-}"
+CLEANUP_MODEL="${CLEANUP_MODEL:-}"
+CLEANUP_KEY="${CLEANUP_KEY:-local}"
+CLEANUP_MAX_SECS="${CLEANUP_MAX_SECS:-4}"
+CLEANUP_EXTRA="${CLEANUP_EXTRA-}"
+[ -n "$CLEANUP_EXTRA" ] || CLEANUP_EXTRA='{"chat_template_kwargs":{"enable_thinking":false}}'
+
+CLEANUP_SYSTEM='You clean up dictated text. Fix punctuation, capitalisation and obvious misheard words. Remove filler words (um, uh, like). Never add, explain, answer or summarise. Do not rephrase, reword or shorten: keep every content word the speaker said. Output only the cleaned text, no quotes, no preamble. Keep the original language.'
+
+RUNDIR="${XDG_RUNTIME_DIR:-/tmp}"
+PIDF="$RUNDIR/dictate-$UID.pid"
+RAWF="$RUNDIR/dictate-$UID.wav"
+LOGDIR="${XDG_CACHE_HOME:-$HOME/.cache}/dictate"
+LOG="$LOGDIR/dictate.log"
+TAG="dictate"
+REC=""   # recorder pid; global so the EXIT trap can reach it after do_record returns
+
+mkdir -p "$LOGDIR" 2>/dev/null
+log()  { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null; }
+say()  { notify-send -a "$TAG" -t 2500 "$1" "${2:-}" 2>/dev/null || true; log "$1 ${2:-}"; printf '%s %s\n' "$1" "${2:-}" >&2; }
+die()  { say "dictate: $1"; log "ERROR $1"; exit 1; }
+running() { [ -s "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null && cat "$PIDF"; }
+
+wipe() { [ -f "$RAWF" ] && { shred -u "$RAWF" 2>/dev/null || rm -f "$RAWF"; }; }
+
+# ---------------------------------------------------------------- delivery ---
+deliver() { # $1 = text, $2 = mode, $3 = window id (optional)
+  local text="$1" mode="${2:-type}" win="${3:-}"
+  [ -n "$text" ] || { say "nothing recognised"; return 1; }
+  printf '%s' "$text" | xclip -selection clipboard 2>/dev/null || true
+  case "$mode" in
+    print) printf '%s\n' "$text" ;;
+    clipboard) say "copied to clipboard" "${text:0:80}" ;;
+    type)
+      if [ -n "$win" ] && [ "$(xdotool getactivewindow 2>/dev/null)" != "$win" ]; then
+        xdotool windowactivate --sync "$win" 2>/dev/null || true
+        sleep 0.05
+      fi
+      # XTEST typing: works in terminals (pi), browsers, Electron; --clearmodifiers keeps a
+      # held modifier from corrupting the text.
+      xdotool type --clearmodifiers --delay 1 -- "$text" 2>/dev/null \
+        || { say "typing failed - text is on the clipboard"; return 1; }
+      ;;
+  esac
+}
+
+# ------------------------------------------------------------- transcription ---
+transcribe() { # $1 = wav path -> prints text
+  local f="$1" out
+  [ -n "$WHISPER_URL" ] || { log "WHISPER_URL unset"; say "set WHISPER_URL in dictate.conf"; return 1; }
+  out=$(curl -sS --max-time 120 \
+        -F "file=@$f" -F "model=$MODEL" -F "response_format=json" -F "language=$LANGUAGE" \
+        "$WHISPER_URL" 2>>"$LOG") || { log "curl failed: $out"; return 1; }
+  printf '%s' "$out" | jq -r '.text // empty' 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+word_count() { printf '%s' "$1" | awk '{n+=NF} END{printf "%d", n+0}'; }
+
+peak_db() { # peak level of a wav in dBFS (negative), or "-inf" for digital silence
+  ffmpeg -hide_banner -nostats -i "$1" -af volumedetect -f null - 2>&1 \
+    | awk '/max_volume:/{print $5+0; found=1} END{if(!found) print "-inf"}'
+}
+
+# Whisper does not answer "nothing" for silence: it invents a phrase ("Thank you.").
+# Measured here: room noise peaks near -46 dBFS, speech at -2 dBFS, so the gate is local.
+has_audio() {
+  local db; db=$(peak_db "$1")
+  case "$db" in -inf*) return 1 ;; esac
+  awk -v a="$db" -v t="$SILENCE_DB" 'BEGIN{exit !(a < t)}' && return 1
+  return 0
+}
+
+# Phrases whisper emits for silence. Only applied to quiet recordings, so someone who
+# really says "thank you" into the microphone is not censored.
+quiet_artifact() {
+  local text norm db
+  text="$1"; db=$(peak_db "$2")
+  case "$db" in -inf*) return 0 ;; esac
+  awk -v a="$db" 'BEGIN{exit !(a >= -30)}' && return 1
+  norm=$(printf '%s' "$text" | tr '[:upper:]' '[:lower:]' | tr -cs '[:alnum:]' ' ')
+  norm=${norm# }; norm=${norm% }
+  case "$norm" in
+    "thank you"|"thanks for watching"|"thank you for watching"|\
+    "please subscribe"|"subtitles by"|"blank audio"|"silence"|"bye") return 0 ;;
+  esac
+  return 1
+}
+
+cleanup_llm() { # $1 = raw transcript -> cleaned transcript
+  local raw="$1" body resp cleaned rw cw
+  [ "$CLEANUP" = 1 ] || { printf '%s' "$raw"; return 0; }
+  # Nothing to clean: asking a chat model to rewrite silence makes it answer conversationally
+  # ("I'm ready to clean up your dictated text…"), which then gets typed as if it were speech.
+  [ -n "${raw//[[:space:]]/}" ] || { log "empty transcript, skipping cleanup"; printf '%s' "$raw"; return 0; }
+  # Fail open: an incomplete cleanup configuration must never cost the transcript.
+  if [ -z "$CLEANUP_URL" ] || [ -z "$CLEANUP_MODEL" ]; then
+    log "cleanup unconfigured, using raw"; printf '%s' "$raw"; return 0
+  fi
+  body=$(jq -nc --arg m "$CLEANUP_MODEL" --arg t "$raw" --arg sys "$CLEANUP_SYSTEM" \
+              --argjson extra "$CLEANUP_EXTRA" '{
+      model: $m, temperature: 0, max_tokens: 512,
+      messages: [ {role: "system", content: $sys}, {role: "user", content: $t} ]
+    } + $extra' 2>/dev/null) || { log "cleanup body failed"; printf '%s' "$raw"; return 0; }
+  resp=$(curl -sS --max-time "$CLEANUP_MAX_SECS" "$CLEANUP_URL" \
+        -H 'Content-Type: application/json' \
+        -H "Authorization: Bearer $CLEANUP_KEY" \
+        -d "$body" 2>>"$LOG") || { log "cleanup timed out/failed, using raw"; printf '%s' "$raw"; return 0; }
+  cleaned=$(printf '%s' "$resp" | jq -r '.choices[0].message.content // empty' 2>/dev/null \
+            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  [ -n "$cleaned" ] || { log "cleanup returned nothing, using raw"; printf '%s' "$raw"; return 0; }
+  # A rewrite that drops most of the words is a silent loss of what was said: keep the raw text.
+  rw=$(word_count "$raw"); cw=$(word_count "$cleaned")
+  if [ "$cw" -lt $(( rw * 3 / 5 )) ]; then
+    log "cleanup dropped content ($cw/$rw words), using raw"; printf '%s' "$raw"; return 0
+  fi
+  printf '%s' "$cleaned"
+}
+
+# ------------------------------------------------------------------ recording ---
+finish() { # transcribe the captured audio and deliver it
+  local mode="${1:-type}" win="${2:-}"
+  local bytes secs text
+  bytes=$(stat -c %s "$RAWF" 2>/dev/null || echo 0)
+  secs=$(awk -v b="$bytes" 'BEGIN{printf "%.2f", b/32000}')   # 16000 Hz * 16-bit mono
+  if awk -v s="$secs" -v m="$MIN_SECS" 'BEGIN{exit !(s < m)}'; then
+    say "too short ($secs s) - ignored"
+    return 1
+  fi
+  say "transcribing ${secs}s…"
+  if ! has_audio "$RAWF"; then say "nothing recorded (silence)"; return 1; fi
+  text=$(transcribe "$RAWF") || { say "transcription failed - see $LOG"; return 1; }
+  text=$(cleanup_llm "$text")
+  if quiet_artifact "$text" "$RAWF"; then wipe; say "nothing recognised (silence)"; return 1; fi
+  wipe
+  [ -n "${text//[[:space:]]/}" ] || { say "nothing recognised"; return 1; }
+  deliver "$text" "$mode" "$win"
+}
+
+do_record() { # $1 = delivery mode
+  local mode="${1:-type}"
+  if [ -n "$(running)" ]; then say "already recording"; exit 0; fi
+  echo $$ >"$PIDF"
+  # A SIGKILLed run cannot trap its way out, so clear what a previous one left behind.
+  pkill -f "parecord.*$RAWF" 2>/dev/null && sleep 0.2
+  wipe
+  local win; win=$(xdotool getactivewindow 2>/dev/null || echo "")
+  local src; src=$(pactl get-default-source 2>/dev/null || echo "")
+  log "start mode=$mode win=$win src=$src"
+  parecord --format=s16le --rate=16000 --channels=1 --file-format=wav \
+           ${src:+--device="$src"} "$RAWF" 2>>"$LOG" &
+  REC=$!
+  local stopping=0 cancelled=0
+  # Never leave a recorder behind, and never leave captured audio on disk.
+  trap 'kill -INT "${REC:-}" 2>/dev/null; wipe; rm -f "$PIDF"' EXIT
+  trap 'stopping=1' USR1
+  trap 'cancelled=1' TERM INT
+  say "● recording — SPACE to finish, Esc to cancel"
+  local t0=$SECONDS
+  while :; do
+    [ "$cancelled" = 1 ] && break
+    [ "$stopping" = 1 ] && break
+    if ! kill -0 "$REC" 2>/dev/null; then log "recorder exited early"; break; fi
+    if [ $(( SECONDS - t0 )) -ge "$MAX_SECS" ]; then log "MAX_SECS reached"; break; fi
+    sleep 0.1
+  done
+  kill -INT "$REC" 2>/dev/null; wait "$REC" 2>/dev/null
+  rm -f "$PIDF"
+  i3-msg -q 'mode "default"' 2>/dev/null || true
+  if [ "$cancelled" = 1 ]; then say "cancelled"; return 0; fi
+  finish "$mode" "$win"
+}
+
+# ------------------------------------------------------------------- actions ---
+case "${1:-start}" in
+  start)   shift || true; do_record "${1:-type}" ;;
+  toggle)  if [ -n "$(running)" ]; then kill -USR1 "$(running)"; else do_record type; fi ;;
+  stop)    p=$(running) || { log "stop: not recording"; exit 0; }; kill -USR1 "$p" ;;
+  cancel)  p=$(running) || { log "cancel: not recording"; exit 0; }; kill -TERM "$p" ;;
+  status)  if p=$(running); then echo "recording (pid $p)"; else echo "idle"; fi
+           echo "endpoint: ${WHISPER_URL:-(unset — see dictate.conf)}"; echo "log: $LOG" ;;
+  --file|-f)
+      file="${2:-}"; shift 2 || true
+      mode="type"; win=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --print) mode=print ;; --type) mode=type ;;
+          --clipboard) mode=clipboard ;;
+          --window) win="${2:-}"; shift ;;
+        esac
+        shift
+      done
+      [ -s "$file" ] || die "no such file: $file"
+      text=$(transcribe "$file") || die "transcription failed"
+      text=$(cleanup_llm "$text")
+      deliver "$text" "$mode" "$win" ;;
+  -h|--help|help) sed -n '2,47p' "$0" ;;
+  *) die "unknown action '$1' (try: start stop cancel toggle status --file)" ;;
+esac
